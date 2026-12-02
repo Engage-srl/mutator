@@ -2,10 +2,12 @@
 
 Clojure follows clj-mutate's symbol rules. Go follows mutate4go, including
 one-way `*` to `/`. Java follows mutate4java. TypeScript, Rust, Python, and
-Dart use the same decisions as Java, spelled in that language.
-Dart leaves null safety (`?.`, `??`, `x!`), `%`, `~/`, `is`, and `as` alone. TypeScript also
-mutates `??` to `||` and `?.` to `.` (removed on a call or index). JavaScript
-files use the TypeScript rules.
+Swift use the same decisions as Java, spelled in that language. Kotlin
+leaves null safety (`?.`, `?:`, `!!`), `%`, ranges, `in`, and `is` alone.
+Dart leaves null safety (`?.`, `??`, `x!`), `%`, `~/`, `is`, and `as` alone. TypeScript
+also mutates `??` to `||` and `?.` to `.` (removed on a call or index).
+Swift mutates `??` to `||` and wraps a boolean condition of `if`, `guard`,
+`while`, or `repeat-while` in `!()`. JavaScript files use the TypeScript rules.
 """
 
 from __future__ import annotations
@@ -37,12 +39,14 @@ _BINARY_PARENTS = {
     "binary_operator",
     "comparison_operator",
     "boolean_operator",
-    "comparison_expression",
-    "equality_expression",
-    "conjunction_expression",
-    "disjunction_expression",
     "additive_expression",
     "multiplicative_expression",
+    "comparison_expression",
+    "equality_expression",
+    "infix_expression",
+    "conjunction_expression",
+    "disjunction_expression",
+    "nil_coalescing_expression",
     # Dart wraps some operator tokens in their own node.
     "multiplicative_operator",
     "relational_operator",
@@ -63,6 +67,27 @@ _SKIPPED_SUBTREES = {"ERROR", "annotation", "file_annotation"}
 
 _KOTLIN_RANGES = {"..": "..<", "..<": ".."}
 _LEGACY_RANGES = {"..": "until"}
+
+# Boolean conditions. A `let` binding is not one of them. `repeat-while` puts
+# the condition after the body; the others put it before.
+_SWIFT_CONDITIONS = {
+    "if_statement",
+    "guard_statement",
+    "while_statement",
+    "repeat_while_statement",
+}
+_SWIFT_SKIP = {
+    "if",
+    "else",
+    "guard",
+    "while",
+    "repeat",
+    "{",
+    "}",
+    "statements",
+    "if_statement",
+    "comment",
+}
 
 _BOOLEANS = {"true": "false", "false": "true", "True": "False", "False": "True"}
 
@@ -118,7 +143,7 @@ _CLOJURE_HEAD = {
 
 class RawSite:
     def __init__(
-        self, line: int, start: int, end: int, original: str, mutant: str, category: str, anchor_line: int = 0
+        self, line: int, start: int, end: int, original: str, mutant: str, category: str, anchor_line: int
     ):
         self.line = line
         # The line its statement starts on. LCOV marks only that line of a multi-line statement.
@@ -161,7 +186,7 @@ def _category(token: str) -> str:
 def _binary_mutant(language: str, token: str) -> str | None:
     if language == "go" and token == "/":
         return None
-    if token == "??" and language != "typescript":
+    if token == "??" and language not in {"typescript", "swift"}:
         return None
     return _BINARY.get(token)
 
@@ -286,12 +311,6 @@ def _in_type(node) -> bool:
     return False
 
 
-def _skipped(node, language: str) -> bool:
-    if language == "typescript":
-        return _in_type(node)
-    return language == "dart" and _dart_skipped(node)
-
-
 def _clojure_head(node, data: bytes) -> str | None:
     for child in node.children:
         if child.type == "sym_lit":
@@ -303,10 +322,10 @@ def _is_head(node) -> bool:
     parent = node.parent
     if parent is None or parent.type != "list_lit":
         return False
+    # The symbol is one of these children, so this loop returns.
     for child in parent.children:
         if child.type == "sym_lit":
             return child.id == node.id
-    return False
 
 
 def _clojure_skipped(node, data: bytes) -> bool:
@@ -323,7 +342,7 @@ def _clojure_skipped(node, data: bytes) -> bool:
 
 
 def _clojure_text(node, data: bytes) -> str:
-    if node.child_count == 0 or node.type in {"sym_lit", "bool_lit", "num_lit"}:
+    if node.type in {"sym_lit", "bool_lit", "num_lit"}:
         return _text(data, node)
     return ""
 
@@ -459,9 +478,53 @@ def _visit_leaf(node, data: bytes, language: str, found: list[RawSite]) -> None:
     _visit_constant(node, token, found)
 
 
-def _visit_node(node, data: bytes, language: str, found: list[RawSite]) -> None:
-    if _skipped(node, language):
+def _ends_swift_conditions(node, child) -> bool:
+    if node.type == "repeat_while_statement":
+        return False
+    return child.type in {"{", "statements"}
+
+
+def _swift_conditions(node):
+    if node.type not in _SWIFT_CONDITIONS:
+        return []
+    found = []
+    binding = False
+    for child in node.children:
+        if _ends_swift_conditions(node, child):
+            break
+        if child.type == ",":
+            binding = False
+            continue
+        if child.type in _SWIFT_SKIP:
+            continue
+        if child.type == "value_binding_pattern":
+            binding = True
+            continue
+        if binding:
+            continue
+        found.append(child)
+    return found
+
+
+def _negate_condition(node, data: bytes, found: list[RawSite]) -> None:
+    original = _text(data, node)
+    if not original.strip():
         return
+    _add(found, node, original, f"!({original})", "conditional")
+
+
+def _visit_swift_conditions(node, data: bytes, found: list[RawSite]) -> None:
+    for condition in _swift_conditions(node):
+        _negate_condition(condition, data, found)
+
+
+def _visit_node(node, data: bytes, language: str, found: list[RawSite]) -> None:
+    if language == "typescript" and _in_type(node):
+        return
+    if language == "dart" and _dart_skipped(node):
+        return
+    if language == "swift":
+        _visit_swift_conditions(node, data, found)
     if node.child_count == 0:
         _visit_leaf(node, data, language, found)
     else:
